@@ -1,37 +1,53 @@
 package com.micr.app
 
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.Typography
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.ExperimentalTextApi
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontVariation
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 
-val Navy950 = Color(0xFF06171F)
-val Navy900 = Color(0xFF0A202A)
-val Navy800 = Color(0xFF102E3A)
-val Navy700 = Color(0xFF173D49)
-val Teal400 = Color(0xFF38D6C5)
-val Teal300 = Color(0xFF6DE6D9)
-val Mist = Color(0xFFE4F3F3)
-val Muted = Color(0xFF99B5BA)
-val Warning = Color(0xFFFFC56E)
+val Ink = Color(0xFF15161A)
+val Paper = Color(0xFFFFFFFF)
+val Fog = Color(0xFFE9ECF1)
+val Slate = Color(0xFF555B66)
+val Marigold = Color(0xFFFFC21A)
+val Cobalt = Color(0xFF1D3FD8)
+val Signal = Color(0xFFD5281B)
 
-private val MicrColors = darkColorScheme(
-    primary = Teal400,
-    onPrimary = Navy950,
-    primaryContainer = Color(0xFF114C51),
-    onPrimaryContainer = Color(0xFFB2FFF6),
-    secondary = Color(0xFF83CAD4),
-    background = Navy950,
-    onBackground = Mist,
-    surface = Navy900,
-    onSurface = Mist,
-    surfaceVariant = Navy800,
-    onSurfaceVariant = Color(0xFFBED1D3),
-    outline = Color(0xFF42616A),
-    error = Color(0xFFFFB4AB),
+@OptIn(ExperimentalTextApi::class)
+private fun face(weight: Int) = Font(
+    R.font.bricolage,
+    weight = FontWeight(weight),
+    variationSettings = FontVariation.Settings(FontVariation.weight(weight)),
+)
+
+val Bricolage = FontFamily(face(400), face(600), face(800))
+
+private fun style(size: Int, line: Int, weight: Int = 400) =
+    TextStyle(fontFamily = Bricolage, fontSize = size.sp, lineHeight = line.sp, fontWeight = FontWeight(weight))
+
+private val MicrType = Typography(
+    displaySmall = style(38, 40, 800),
+    headlineSmall = style(28, 31, 800),
+    titleLarge = style(21, 26, 600),
+    bodyLarge = style(17, 24),
+    bodyMedium = style(16, 22),
+    bodySmall = style(14, 20),
+    labelLarge = style(17, 22, 600),
 )
 
 @Composable
 fun MicrTheme(content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = MicrColors, content = content)
+    MaterialTheme(
+        colorScheme = lightColorScheme(primary = Ink, onPrimary = Paper, background = Paper, onBackground = Ink, surface = Paper, onSurface = Ink, error = Signal),
+        typography = MicrType,
+        content = content,
+    )
 }

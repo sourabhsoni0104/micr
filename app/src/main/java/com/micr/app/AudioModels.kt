@@ -99,11 +99,23 @@ internal fun AudioDeviceInfo.toEndpoint(direction: EndpointDirection): AudioEndp
     val typeName = audioDeviceTypeName(type)
     return AudioEndpoint(
         stableKey = DeviceSelectionPolicy.stableKey(type, product, addressValue),
-        name = product ?: typeName,
-        detail = audioEndpointDetail(typeName, addressValue),
+        name = audioEndpointName(type, product, addressValue),
+        detail = typeName,
         direction = direction,
         deviceId = id,
     )
+}
+
+/** Built-in parts report the phone's model code as their name, so they are named by where they are instead. */
+internal fun audioEndpointName(type: Int, product: String?, address: String?): String {
+    val place = address.orEmpty().trim().takeIf { text -> text.isNotEmpty() && text.all { it.isLetter() || it == ' ' } }
+        ?.replaceFirstChar(Char::uppercaseChar)
+    return when (type) {
+        AudioDeviceInfo.TYPE_BUILTIN_MIC -> if (place == null) "Built-in microphone" else "$place microphone"
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE ->
+            audioDeviceTypeName(type)
+        else -> product?.takeIf { it.isNotBlank() } ?: audioDeviceTypeName(type)
+    }
 }
 
 internal fun audioEndpointDetail(typeName: String, address: String?): String {
@@ -150,11 +162,14 @@ data class MicrUiState(
     val selectedOutputKey: String? = null,
     val isRecording: Boolean = false,
     val isPlaying: Boolean = false,
-    val isTone: Boolean = false,
     val level: Float = 0f,
     val levelDb: Float = -80f,
     val elapsedMs: Long = 0,
-    val clipDurationMs: Long = 0,
+    val clips: List<MicClip> = emptyList(),
+    val liveWave: List<Float> = emptyList(),
+    val playingKey: String? = null,
+    val playProgress: Float = 0f,
+    val toneSide: ToneSide? = null,
     val inputRoute: String? = null,
     val outputRoute: String? = null,
     val routeNotice: String? = null,

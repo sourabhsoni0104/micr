@@ -17,9 +17,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.PI
 import kotlin.math.max
-import kotlin.math.sin
 
 class MicrAudioController(context: Context) {
     private val appContext = context.applicationContext
@@ -41,7 +39,6 @@ class MicrAudioController(context: Context) {
 
     @Volatile private var activeRecord: AudioRecord? = null
     @Volatile private var activeTrack: AudioTrack? = null
-    @Volatile private var capturedClip = ShortArray(0)
     @Volatile private var operationStopMessage: String? = null
 
     private val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
@@ -92,14 +89,14 @@ class MicrAudioController(context: Context) {
             selectedOutputKey = outputResult.selectedKey,
             message = when {
                 inputRead == null || outputRead == null -> "Some device details are unavailable. Allow Nearby devices and try again."
-                inputResult.wasReset || outputResult.wasReset -> "A selected device disconnected. Micr switched that route to Automatic."
+                inputResult.wasReset || outputResult.wasReset -> "The device you were testing disconnected. Micr went back to the phone default."
                 else -> oldState.message
             },
         )
         if ((inputResult.wasReset && recordingFlag.get()) ||
             (outputResult.wasReset && playbackFlag.get())
         ) {
-            stopEverything("The selected audio device disconnected. Audio stopped and the route returned to Automatic.")
+            stopEverything("The device you were testing disconnected, so the test stopped.")
         }
     }
 
@@ -109,7 +106,7 @@ class MicrAudioController(context: Context) {
                 .filter { isSelectableAudioDevice(it.type, direction) }
                 .map { it.toEndpoint(direction) }
                 .distinctBy { it.stableKey }
-                .sortedWith(compareBy<AudioEndpoint> { it.detail.contains("Built-in").not() }.thenBy { it.name })
+                .sortedWith(compareBy<AudioEndpoint> { !it.detail.contains("Built-in") }.thenBy { it.name })
         }.getOrNull()
 
     fun selectInput(stableKey: String?) {
@@ -153,6 +150,7 @@ class MicrAudioController(context: Context) {
         mutableState.value = mutableState.value.copy(
             isRecording = true,
             elapsedMs = 0,
+            liveWave = emptyList(),
             level = 0f,
             levelDb = -80f,
             inputRoute = null,
@@ -210,7 +208,8 @@ class MicrAudioController(context: Context) {
             var written = 0
             val startedAt = System.nanoTime()
             var completionMessage: String? = null
-            var completionDuration = 0L
+            var completedClip: MicClip? = null
+            var heardThrough: AudioDeviceInfo? = null
 
             try {
                 if (!recordingFlag.get()) return@execute
@@ -238,9 +237,11 @@ class MicrAudioController(context: Context) {
                                     elapsedMs = elapsed.coerceAtMost(MAX_RECORDING_SECONDS * 1000L),
                                     level = level,
                                     levelDb = db,
+                                    liveWave = mutableState.value.liveWave + level,
                                 )
                             }
                         }
+                        recorder.routedDevice?.let { heardThrough = it }
                         postInputRoute(recorder.routedDevice, selectedKey, preferenceAccepted)
                     } else if (count < 0 && recordingFlag.get()) {
                         throw IllegalStateException("Audio capture failed ($count)")
@@ -249,14 +250,18 @@ class MicrAudioController(context: Context) {
                     }
                 }
                 if (written > 0) {
-                    capturedClip = allSamples.copyOf(written)
-                    completionDuration = written * 1000L / sampleRate
+                    val samples = allSamples.copyOf(written)
+                    val endpoint = heardThrough?.toEndpoint(EndpointDirection.INPUT)
+                    completedClip = MicClip(
+                        key = endpoint?.stableKey ?: "unknown",
+                        name = endpoint?.routeLabel() ?: "Unknown microphone",
+                        samples = samples,
+                        durationMs = written * 1000L / sampleRate,
+                        waveform = ClipAnalysis.waveform(samples, WAVEFORM_SLICES),
+                        report = ClipAnalysis.report(samples, sampleRate),
+                    )
                 }
-                completionMessage = if (written == allSamples.size) {
-                    "10-second recording complete."
-                } else if (written > 0) {
-                    "Recording saved in memory."
-                } else "Recording stopped."
+                if (written == 0) completionMessage = "Nothing was recorded. Try again."
             } catch (error: Exception) {
                 if (recordingFlag.get()) completionMessage = "Recording stopped: ${error.safeMessage()}"
             } finally {
@@ -274,8 +279,7 @@ class MicrAudioController(context: Context) {
                         isRecording = false,
                         level = 0f,
                         levelDb = -80f,
-                        elapsedMs = if (completionDuration > 0) completionDuration else current.elapsedMs,
-                        clipDurationMs = if (completionDuration > 0) completionDuration else current.clipDurationMs,
+                        clips = completedClip?.let { ClipAnalysis.keep(current.clips, it) } ?: current.clips,
                         message = stoppedMessage ?: completionMessage ?: current.message,
                     )
                     operationActive.set(false)
@@ -289,26 +293,21 @@ class MicrAudioController(context: Context) {
         runCatching { activeRecord?.stop() }
     }
 
-    fun playRecording() {
-        val clip = capturedClip.copyOf()
-        if (clip.isEmpty()) {
-            mutableState.value = mutableState.value.copy(message = "Record a clip first.")
-            return
-        }
-        startPlayback(clip, isTone = false)
+    fun playClip(key: String) {
+        val clip = mutableState.value.clips.firstOrNull { it.key == key } ?: return
+        startPlayback(clip.samples, clipKey = key, side = null)
     }
 
-    fun playTestTone() {
-        val sampleCount = SAMPLE_RATE * TONE_DURATION_MS / 1000
-        val tone = ShortArray(sampleCount) { index ->
-            val envelope = minOf(1.0, index / (SAMPLE_RATE * 0.03), (sampleCount - index) / (SAMPLE_RATE * 0.05))
-                .coerceAtLeast(0.0)
-            (sin(2.0 * PI * TONE_FREQUENCY * index / SAMPLE_RATE) * Short.MAX_VALUE * 0.16 * envelope).toInt().toShort()
-        }
-        startPlayback(tone, isTone = true)
+    fun playTone(side: ToneSide) {
+        startPlayback(TestTone.stereo(side, SAMPLE_RATE, TONE_DURATION_MS, TONE_FREQUENCY), clipKey = null, side = side)
     }
 
-    private fun startPlayback(samples: ShortArray, isTone: Boolean) {
+    /** A tone has two channels, a recorded clip has one. */
+    private fun startPlayback(samples: ShortArray, clipKey: String?, side: ToneSide?) {
+        val isTone = side != null
+        val channels = if (isTone) 2 else 1
+        val channelMask = if (isTone) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+        val frames = samples.size / channels
         if (!operationActive.compareAndSet(false, true)) return
         playbackFlag.set(true)
         operationStopMessage = null
@@ -322,7 +321,9 @@ class MicrAudioController(context: Context) {
         }
         mutableState.value = mutableState.value.copy(
             isPlaying = true,
-            isTone = isTone,
+            toneSide = side,
+            playingKey = clipKey,
+            playProgress = 0f,
             outputRoute = null,
             routeNotice = null,
             message = null,
@@ -335,7 +336,7 @@ class MicrAudioController(context: Context) {
             }
             val minimumBuffer = AudioTrack.getMinBufferSize(
                 SAMPLE_RATE,
-                AudioFormat.CHANNEL_OUT_MONO,
+                channelMask,
                 AudioFormat.ENCODING_PCM_16BIT,
             )
             val track = try {
@@ -350,7 +351,7 @@ class MicrAudioController(context: Context) {
                         AudioFormat.Builder()
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .setSampleRate(SAMPLE_RATE)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .setChannelMask(channelMask)
                             .build()
                     )
                     .setBufferSizeInBytes(max(minimumBuffer, 4096))
@@ -383,14 +384,15 @@ class MicrAudioController(context: Context) {
                     else if (count < 0 && playbackFlag.get()) throw IllegalStateException("Audio output failed ($count)")
                     else if (count < 0) break
                     postOutputRoute(track.routedDevice, selectedKey, preferenceAccepted)
+                    postProgress(track.playbackHeadPosition, frames)
                 }
                 if (playbackFlag.get()) {
-                    val deadline = System.nanoTime() + (samples.size * 1000L / SAMPLE_RATE + 500L) * 1_000_000L
-                    while (playbackFlag.get() && track.playbackHeadPosition < samples.size && System.nanoTime() < deadline) {
+                    val deadline = System.nanoTime() + (frames * 1000L / SAMPLE_RATE + 500L) * 1_000_000L
+                    while (playbackFlag.get() && track.playbackHeadPosition < frames && System.nanoTime() < deadline) {
+                        postProgress(track.playbackHeadPosition, frames)
                         Thread.sleep(20)
                     }
                 }
-                completionMessage = if (isTone) "Tone test complete." else "Playback complete."
             } catch (error: Exception) {
                 if (playbackFlag.get()) completionMessage = "Playback stopped: ${error.safeMessage()}"
             } finally {
@@ -406,7 +408,8 @@ class MicrAudioController(context: Context) {
                 mainHandler.post {
                     mutableState.value = mutableState.value.copy(
                         isPlaying = false,
-                        isTone = false,
+                        toneSide = null,
+                        playingKey = null,
                         message = stoppedMessage ?: completionMessage ?: mutableState.value.message,
                     )
                     operationActive.set(false)
@@ -444,6 +447,13 @@ class MicrAudioController(context: Context) {
         audioExecutor.shutdownNow()
     }
 
+    private fun postProgress(position: Int, frames: Int) {
+        val progress = (position.toFloat() / frames.coerceAtLeast(1)).coerceIn(0f, 1f)
+        mainHandler.post {
+            if (playbackFlag.get()) mutableState.value = mutableState.value.copy(playProgress = progress)
+        }
+    }
+
     private fun findDevice(stableKey: String?, flags: Int): AudioDeviceInfo? {
         if (stableKey == null) return null
         return runCatching {
@@ -459,7 +469,7 @@ class MicrAudioController(context: Context) {
         mainHandler.post {
             if (recordingFlag.get()) {
                 mutableState.value = mutableState.value.copy(
-                    inputRoute = actualEndpoint?.routeLabel() ?: "Resolving route…",
+                    inputRoute = actualEndpoint?.routeLabel() ?: "Finding out…",
                     routeNotice = notice,
                 )
             }
@@ -472,7 +482,7 @@ class MicrAudioController(context: Context) {
         mainHandler.post {
             if (playbackFlag.get()) {
                 mutableState.value = mutableState.value.copy(
-                    outputRoute = actualEndpoint?.routeLabel() ?: "Resolving route…",
+                    outputRoute = actualEndpoint?.routeLabel() ?: "Finding out…",
                     routeNotice = notice,
                 )
             }
@@ -489,7 +499,7 @@ class MicrAudioController(context: Context) {
     }
 
     private fun AudioEndpoint.routeLabel(): String =
-        if (name.equals(detail, ignoreCase = true)) name else "$name · $detail"
+        if (name == detail || detail == "Built-in microphone") name else "$name ($detail)"
 
     private fun finishRecordingWithError(message: String) {
         recordingFlag.set(false)
@@ -529,7 +539,8 @@ class MicrAudioController(context: Context) {
         mainHandler.post {
             mutableState.value = mutableState.value.copy(
                 isPlaying = false,
-                isTone = false,
+                toneSide = null,
+                playingKey = null,
                 message = stoppedMessage ?: mutableState.value.message,
             )
             operationActive.set(false)
@@ -542,7 +553,8 @@ class MicrAudioController(context: Context) {
         mainHandler.post {
             mutableState.value = mutableState.value.copy(
                 isPlaying = false,
-                isTone = false,
+                toneSide = null,
+                playingKey = null,
                 message = message,
             )
             operationActive.set(false)
@@ -559,6 +571,7 @@ class MicrAudioController(context: Context) {
         private const val INPUT_KEY = "selected_input"
         private const val OUTPUT_KEY = "selected_output"
         private const val SAMPLE_RATE = 16_000
+        private const val WAVEFORM_SLICES = 72
         private const val MAX_RECORDING_SECONDS = 10
         private const val TONE_DURATION_MS = 850
         private const val TONE_FREQUENCY = 660.0
